@@ -12,10 +12,19 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.shiro.SecurityUtils;
 import org.jeecg.common.exception.JeecgBootException;
 import org.jeecg.common.system.vo.LoginUser;
+import org.jeecg.modules.bems.lighting.dto.LightingCircuitExportDto;
 import org.jeecg.modules.bems.lighting.dto.LightingCircuitQueryDto;
 import org.jeecg.modules.bems.lighting.entity.LightingCircuit;
 import org.jeecg.modules.bems.lighting.entity.LightingArea;
+import org.jeecg.modules.bems.lighting.entity.LightingDistrict;
 import org.jeecg.modules.bems.lighting.entity.LightingOperationLog;
+import org.jeecg.modules.bems.lighting.service.ILightingDistrictService;
+import org.jeecg.modules.bems.permission.holder.DataPermissionHolder;
+import org.jeecg.modules.bems.permission.vo.UserDataScope;
+import org.jeecgframework.poi.excel.ExcelExportUtil;
+import org.jeecgframework.poi.excel.entity.ExportParams;
+import org.jeecgframework.poi.excel.entity.enmus.ExcelType;
+import org.apache.poi.ss.usermodel.Workbook;
 import org.jeecg.modules.bems.lighting.mapper.CircuitMapper;
 import org.jeecg.modules.bems.lighting.service.ILightingCircuitService;
 import org.jeecg.modules.bems.lighting.service.ILightingAreaService;
@@ -25,10 +34,17 @@ import org.jeecg.modules.bems.lighting.mq.send.LightingSendService;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import javax.servlet.http.HttpServletResponse;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.net.URLEncoder;
 import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 
 @Service
@@ -39,40 +55,175 @@ public class LightingCircuitServiceImpl extends ServiceImpl<CircuitMapper, Light
 
     private final ILightingAreaService areaService;
 
+    private final ILightingDistrictService districtService;
+
     private final ILightingOperationLogService lightingOperationLogService;
 
     private final LightingSendService sendService;
 
+    /** 用于"查不到任何允许的区域"时让查询必然为空（area_id 不会是 -1） */
+    private static final long NO_MATCH_AREA_ID = -1L;
+
     @Override
     public IPage<LightingCircuit> listPage(LightingCircuitQueryDto params) {
-        LambdaQueryWrapper<LightingCircuit> queryWrapper = new LambdaQueryWrapper<LightingCircuit>()
-                .eq(params.getAreaId() != null, LightingCircuit::getAreaId, params.getAreaId());
-        // 按片区筛选：先查出该片区下的区域ID集合，再过滤回路
-        if(params.getDistrictId() != null){
-            List<Long> districtAreaIds = areaService.list(new LambdaQueryWrapper<LightingArea>()
-                            .eq(LightingArea::getDistrictId, params.getDistrictId()))
-                    .stream()
-                    .map(LightingArea::getId)
-                    .collect(Collectors.toList());
-            if(districtAreaIds.isEmpty()){
-                return new Page<>(params.getPageNo(), params.getPageSize());
-            }
-            queryWrapper.in(LightingCircuit::getAreaId, districtAreaIds);
+        Page<LightingCircuit> page = super.page(new Page<>(params.getPageNo(), params.getPageSize()),
+                buildQueryWrapper(params));
+        fillAreaAndDistrict(page.getRecords());
+        return page;
+    }
+
+    /**
+     * 回路列表查询条件（listPage 与 exportExcel 共用，2026-11-16）
+     * <p>
+     * 支持：关键字(回路名称/编号模糊)、状态(开启/关闭)、片区、区域、数据权限。
+     * 片区与数据权限都最终落到 area_id IN (...)，且与前端传的 areaId 取交集。
+     */
+    private LambdaQueryWrapper<LightingCircuit> buildQueryWrapper(LightingCircuitQueryDto params) {
+        LambdaQueryWrapper<LightingCircuit> wrapper = new LambdaQueryWrapper<>();
+
+        String keyword = params.getKeyword() == null ? null : params.getKeyword().trim();
+        if (keyword != null && !keyword.isEmpty()) {
+            wrapper.and(q -> q.like(LightingCircuit::getCircuitName, keyword)
+                    .or().like(LightingCircuit::getCircuitCode, keyword));
         }
-        Page<LightingCircuit> page = super.page(new Page<>(params.getPageNo(), params.getPageSize()), queryWrapper);
-        List<LightingCircuit> records = page.getRecords();
-        Set<Long> areaIds = records.stream().map(LightingCircuit::getAreaId).collect(Collectors.toSet());
-        Map<Long,String> areaMap = areaService.getByIds(areaIds)
+        String status = params.getStatus() == null ? null : params.getStatus().trim();
+        if (status != null && !status.isEmpty()) {
+            wrapper.eq(LightingCircuit::getStatus, status);
+        }
+        wrapper.eq(params.getAreaId() != null, LightingCircuit::getAreaId, params.getAreaId());
+
+        // 片区筛选 -> 该片区下区域ID集合
+        Set<Long> allowedAreaIds = null;
+        if (params.getDistrictId() != null) {
+            allowedAreaIds = areaIdsByDistrict(params.getDistrictId());
+        }
+        // 数据权限 -> 当前用户允许片区的区域ID集合（null 表示不限制）
+        Set<Long> scopeAreaIds = allowedAreaIdsByScope();
+        if (allowedAreaIds != null && scopeAreaIds != null) {
+            allowedAreaIds.retainAll(scopeAreaIds);
+            if (allowedAreaIds.isEmpty()) {
+                wrapper.eq(LightingCircuit::getAreaId, NO_MATCH_AREA_ID);
+                return wrapper;
+            }
+            wrapper.in(LightingCircuit::getAreaId, allowedAreaIds);
+        } else if (allowedAreaIds != null) {
+            if (allowedAreaIds.isEmpty()) {
+                wrapper.eq(LightingCircuit::getAreaId, NO_MATCH_AREA_ID);
+                return wrapper;
+            }
+            wrapper.in(LightingCircuit::getAreaId, allowedAreaIds);
+        } else if (scopeAreaIds != null) {
+            if (scopeAreaIds.isEmpty()) {
+                wrapper.eq(LightingCircuit::getAreaId, NO_MATCH_AREA_ID);
+                return wrapper;
+            }
+            wrapper.in(LightingCircuit::getAreaId, scopeAreaIds);
+        }
+        return wrapper;
+    }
+
+    private Set<Long> areaIdsByDistrict(Long districtId) {
+        return areaService.list(new LambdaQueryWrapper<LightingArea>()
+                        .eq(LightingArea::getDistrictId, districtId))
                 .stream()
-                .collect(Collectors.toMap(LightingArea::getId, LightingArea::getAreaName));
+                .map(LightingArea::getId)
+                .collect(Collectors.toSet());
+    }
+
+    /**
+     * 当前用户允许的片区 -> 区域ID集合。返回 null 表示不限制（没配权限 = 看全部）。
+     */
+    private Set<Long> allowedAreaIdsByScope() {
+        UserDataScope dataScope = DataPermissionHolder.getDataScope();
+        Set<Long> allowedDistricts = dataScope == null ? null : dataScope.getPermissionIds("DISTRICT");
+        if (allowedDistricts == null || allowedDistricts.isEmpty()) {
+            return null;
+        }
+        return areaService.list(new LambdaQueryWrapper<LightingArea>()
+                        .in(LightingArea::getDistrictId, allowedDistricts))
+                .stream()
+                .map(LightingArea::getId)
+                .collect(Collectors.toSet());
+    }
+
+    /**
+     * 回填区域名称/片区/空间/区域编码，并按实时计算开启总时长（只改出参不落库）
+     */
+    private void fillAreaAndDistrict(List<LightingCircuit> records) {
+        if (records == null || records.isEmpty()) {
+            return;
+        }
+        Set<Long> areaIds = records.stream()
+                .map(LightingCircuit::getAreaId)
+                .filter(Objects::nonNull)
+                .collect(Collectors.toSet());
+        if (areaIds.isEmpty()) {
+            return;
+        }
+        Map<Long, LightingArea> areaMap = areaService.getByIds(areaIds).stream()
+                .collect(Collectors.toMap(LightingArea::getId, Function.identity(), (a, b) -> a));
+        Set<Long> districtIds = areaMap.values().stream()
+                .map(LightingArea::getDistrictId)
+                .filter(Objects::nonNull)
+                .collect(Collectors.toSet());
+        Map<Long, String> districtNameMap = districtIds.isEmpty()
+                ? java.util.Collections.emptyMap()
+                : districtService.listByIds(districtIds).stream()
+                        .collect(Collectors.toMap(LightingDistrict::getId, LightingDistrict::getDistrictName, (a, b) -> a));
+
+        LocalDateTime now = LocalDateTime.now();
         for (LightingCircuit record : records) {
-            record.setAreaName(areaMap.get(record.getAreaId()));
+            LightingArea area = areaMap.get(record.getAreaId());
+            if (area != null) {
+                record.setAreaName(area.getAreaName());
+                record.setSpaceName(area.getSpaceName());
+                record.setDistrictId(area.getDistrictId());
+                record.setDistrictName(area.getDistrictId() == null ? null : districtNameMap.get(area.getDistrictId()));
+                if (record.getAreaCode() == null || record.getAreaCode().isEmpty()) {
+                    record.setAreaCode(area.getAreaCode());
+                }
+            }
             // 开启总时长按实时计算（只改出参不落库）：
             // - 开启中：累计值 + 当前开启周期已运行时长
             // - 已关闭：显示累计值；累计值为空且本周期时长可算时，兜底显示本次开关周期时长（避免历史数据缺失显示0）
-            fillDisplayDuration(record, LocalDateTime.now());
+            fillDisplayDuration(record, now);
         }
-        return page;
+    }
+
+    @Override
+    public void exportExcel(LightingCircuitQueryDto params, HttpServletResponse response) {
+        List<LightingCircuit> list = super.list(buildQueryWrapper(params));
+        fillAreaAndDistrict(list);
+        DateTimeFormatter timeFmt = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+        List<LightingCircuitExportDto> rows = list.stream().map(c -> {
+            LightingCircuitExportDto dto = new LightingCircuitExportDto();
+            dto.setCircuitName(c.getCircuitName());
+            dto.setCircuitCode(c.getCircuitCode());
+            dto.setDistrictName(c.getDistrictName());
+            dto.setAreaName(c.getAreaName());
+            dto.setAreaCode(c.getAreaCode());
+            dto.setStatus(c.getStatus());
+            dto.setElectricCurrent(c.getElectricCurrent());
+            dto.setRatedElectricCurrent(c.getRatedElectricCurrent());
+            dto.setAllDuration(c.getAllDuration());
+            dto.setStartTime(c.getStartTime() == null ? "" : c.getStartTime().format(timeFmt));
+            dto.setClosingTime(c.getClosingTime() == null ? "" : c.getClosingTime().format(timeFmt));
+            return dto;
+        }).collect(Collectors.toList());
+
+        try (Workbook workbook = ExcelExportUtil.exportExcel(
+                new ExportParams("回路列表", "回路列表", ExcelType.XSSF), LightingCircuitExportDto.class, rows);
+             OutputStream out = response.getOutputStream()) {
+            response.setContentType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;charset=utf-8");
+            String fileName = URLEncoder.encode("回路列表_" + LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMddHHmmss")), "UTF-8")
+                    .replaceAll("\\+", "%20");
+            response.setHeader("Content-Disposition", "attachment;filename=" + fileName + ".xlsx");
+            workbook.write(out);
+            out.flush();
+        } catch (IOException e) {
+            log.error("导出回路列表Excel失败", e);
+            throw new JeecgBootException("导出Excel失败");
+        }
     }
 
     @Override

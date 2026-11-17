@@ -23,6 +23,7 @@ import org.jeecg.modules.bems.permission.holder.DataPermissionHolder;
 import org.jeecg.modules.bems.permission.vo.UserDataScope;
 import org.springframework.web.bind.annotation.*;
 
+import javax.servlet.http.HttpServletResponse;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -48,9 +49,17 @@ public class CircuitController {
     private final ILightingPlanService planService;
 
     @ApiOperation("分页查询回路列表")
+    @DataPermission
     @GetMapping("/listPage")
     public Result<IPage<LightingCircuit>> listPage(LightingCircuitQueryDto param){
         return Result.ok(service.listPage(param));
+    }
+
+    @ApiOperation("导出回路列表Excel（查询条件同 listPage，不分页）")
+    @DataPermission
+    @GetMapping("/export")
+    public void export(LightingCircuitQueryDto params, HttpServletResponse response){
+        service.exportExcel(params, response);
     }
 
     @ApiOperation("查询所有回路（含区域名称）")

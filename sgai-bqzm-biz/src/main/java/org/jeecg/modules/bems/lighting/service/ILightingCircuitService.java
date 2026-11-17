@@ -5,9 +5,16 @@ import com.baomidou.mybatisplus.extension.service.IService;
 import org.jeecg.modules.bems.lighting.dto.LightingCircuitQueryDto;
 import org.jeecg.modules.bems.lighting.entity.LightingCircuit;
 
+import javax.servlet.http.HttpServletResponse;
+
 public interface ILightingCircuitService extends IService<LightingCircuit> {
 
     IPage<LightingCircuit> listPage(LightingCircuitQueryDto params);
+
+    /**
+     * 导出回路列表 Excel（查询条件与 listPage 一致，不分页；2026-11-16 新增）
+     */
+    void exportExcel(LightingCircuitQueryDto params, HttpServletResponse response);
 
     void open(Long id);
 
