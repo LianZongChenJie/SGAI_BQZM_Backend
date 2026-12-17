@@ -16,6 +16,7 @@ import org.jeecg.modules.bems.lighting.mq.message.LightInfoUpdateLoad;
 import org.jeecg.modules.bems.lighting.mq.message.PowerBoxData;
 import org.jeecg.modules.bems.lighting.mq.send.LightingSendService;
 import org.jeecg.modules.bems.lighting.service.*;
+import org.jeecg.modules.bems.lighting.util.LightingLogLimiter;
 import org.springframework.amqp.core.Message;
 import org.springframework.amqp.rabbit.annotation.RabbitListener;
 
@@ -524,21 +525,37 @@ public class LightingMsgListener {
         }
 
         if (circuit == null) {
-            log.warn("【公区】未找到对应的回路，circuit_code={}", fullCircuitCode);
+            // 限流：同网关 5 分钟最多一条，并带上期间累计条数（生产此前约 54 万条/天）
+            long suppressed = LightingLogLimiter.tryAcquire("903-notfound:" + gatewayCode);
+            if (suppressed >= 0) {
+                log.warn("【公区】未找到对应的回路，circuit_code={}（近5分钟同类共{}条）", fullCircuitCode, suppressed + 1);
+            }
             return;
         }
 
         // DataType=1：value 是电流信息，只更新电流字段
         if ("1".equals(dataType)) {
+            double current;
             try {
-                double current = Double.parseDouble(value.trim());
-                // 定向更新电流：整实体 updateById 会把查库时的旧快照（状态/开关时间/操作人）回写，
-                // 电流消息频率高，与状态消息并发时会覆盖刚写入的新状态
-                circuitService.updateElectricCurrent(circuit.getId(), current);
-//                    log.info("【北区】更新回路电流：circuit_code={}, current={}A", fullCircuitCode, current);
+                current = Double.parseDouble(value.trim());
             } catch (NumberFormatException e) {
-                log.warn("【北区】电流值异常，未更新：circuit_code={}, value={}", fullCircuitCode, value);
+                current = Double.NaN;
             }
+            // 数据校验：非有限数、负数、超过合理上限（实际回路电流远小于 1000A）一律丢弃。
+            // 此前超大值（如 1.04E+34）写 electric_current 会触发达梦“数字溢出”抛异常，
+            // 被外层 catch 打成 ERROR + 全堆栈（生产约 5 千条/天、46MB 堆栈）；此处拦截后不再进 updateElectricCurrent。
+            if (!Double.isFinite(current) || current < 0D || current > 100000D) {
+                long suppressed = LightingLogLimiter.tryAcquire("current-invalid:" + gatewayCode);
+                if (suppressed >= 0) {
+                    log.warn("【北区】电流值异常已忽略：gateway={}, circuit={}, value={}（近5分钟同类共{}条）",
+                            gatewayCode, circuitCode, value, suppressed + 1);
+                }
+                return;
+            }
+            // 定向更新电流：整实体 updateById 会把查库时的旧快照（状态/开关时间/操作人）回写，
+            // 电流消息频率高，与状态消息并发时会覆盖刚写入的新状态
+            circuitService.updateElectricCurrent(circuit.getId(), current);
+//                log.info("【北区】更新回路电流：circuit_code={}, current={}A", fullCircuitCode, current);
             return;
         }
 
@@ -809,7 +826,11 @@ public class LightingMsgListener {
         String areaIdStr = msg.getString("AreaID");
         String value = msg.getString("Value");
         if (StringUtils.isEmpty(areaIdStr) || StringUtils.isEmpty(value)) {
-            log.warn("【公区905】状态消息参数不完整，跳过：msg={}", msg.toJSONString());
+            // 限流：154.100 网关上报含 CircuitCode 无 AreaID 的消息，5 分钟最多一条给排查留一条样例（生产约 105 万条/天）
+            long suppressed = LightingLogLimiter.tryAcquire("905-param:" + gatewayCode);
+            if (suppressed >= 0) {
+                log.warn("【公区905】状态消息参数不完整，跳过：（近5分钟同类共{}条）样例 msg={}", suppressed + 1, msg.toJSONString());
+            }
             return;
         }
         // 解析状态：0=开、1=关（905 控制值映射：0=全开、1=全关）
@@ -899,11 +920,18 @@ public class LightingMsgListener {
             } else if (numValue == 2) {
                 status = LightingCircuit.STATUS_OFF;
             } else {
-                log.warn("【公区906】状态值异常，跳过：msg={}", msg.toJSONString());
+                // 限流：154.2 网关 Value 恒为 0，5 分钟最多一条给排查留一条样例（生产约 28 万条/天）
+                long suppressed = LightingLogLimiter.tryAcquire("906-invalid:" + gatewayCode);
+                if (suppressed >= 0) {
+                    log.warn("【公区906】状态值异常，跳过：（近5分钟同类共{}条）样例 msg={}", suppressed + 1, msg.toJSONString());
+                }
                 return;
             }
         } catch (NumberFormatException e) {
-            log.warn("【公区906】状态值异常，跳过：msg={}", msg.toJSONString());
+            long suppressed = LightingLogLimiter.tryAcquire("906-invalid:" + gatewayCode);
+            if (suppressed >= 0) {
+                log.warn("【公区906】状态值异常，跳过：（近5分钟同类共{}条）样例 msg={}", suppressed + 1, msg.toJSONString());
+            }
             return;
         }
 
@@ -921,7 +949,11 @@ public class LightingMsgListener {
                 .in(LightingCircuit::getAreaId, areaIds)
                 .eq(LightingCircuit::getCircuitCode, areaIdStr), areaIdStr);
         if (circuit == null) {
-            log.warn("【公区906】未找到对应的回路，AreaID(circuit_code)={}, gatewayCode={}", areaIdStr, gatewayCode);
+            long suppressed = LightingLogLimiter.tryAcquire("906-notfound:" + gatewayCode);
+            if (suppressed >= 0) {
+                log.warn("【公区906】未找到对应的回路，AreaID(circuit_code)={}, gatewayCode={}（近5分钟同类共{}条）",
+                        areaIdStr, gatewayCode, suppressed + 1);
+            }
             return;
         }
         LightingArea area = areaService.getById(circuit.getAreaId());
