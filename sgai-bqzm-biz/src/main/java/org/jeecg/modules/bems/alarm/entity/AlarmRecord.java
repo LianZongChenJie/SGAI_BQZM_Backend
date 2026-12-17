@@ -75,13 +75,14 @@ public class AlarmRecord {
 
     private String alarmLevelName;
 
-    private String pointId;
+    private Long pointId;
 
     private String pointName;
 
     private String timeGranularity;
 
-    private String alarmValue;
+    /** 异常值（字段名与 sgai-alarm 的 AlarmRecord.value 对齐） */
+    private String value;
 
     private String conditionValue;
 

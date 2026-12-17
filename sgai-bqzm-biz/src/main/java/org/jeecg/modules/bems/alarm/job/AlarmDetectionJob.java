@@ -4,12 +4,10 @@ import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import lombok.AllArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
-import org.jeecg.modules.bems.alarm.entity.AlarmRecord;
+import org.jeecg.modules.bems.alarm.constant.AlarmPointCode;
 import org.jeecg.modules.bems.alarm.entity.AlarmRulePoint;
 import org.jeecg.modules.bems.alarm.entity.AlarmRules;
-import org.jeecg.modules.bems.alarm.mapper.AlarmRecordMapper;
-import org.jeecg.modules.bems.alarm.mapper.AlarmRulePointMapper;
-import org.jeecg.modules.bems.alarm.mapper.AlarmRulesMapper;
+import org.jeecg.modules.bems.alarm.service.AlarmRemoteService;
 import org.jeecg.modules.bems.lighting.entity.LightingArea;
 import org.jeecg.modules.bems.lighting.entity.LightingBoxTelemetry;
 import org.jeecg.modules.bems.lighting.entity.LightingCircuit;
@@ -19,7 +17,6 @@ import org.jeecg.modules.bems.lighting.service.ILightingCircuitService;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
-import java.time.LocalDateTime;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -28,9 +25,10 @@ import java.util.stream.Collectors;
 
 /**
  * 报警判定定时任务（表驱动）。
- * <p>数据来源：{@code alarm_rules} + {@code alarm_rule_point}（规则与阈值都在表里）；
- * 取值来源：{@code lighting_circuit} 与 {@code lighting_box_telemetry}。</p>
- * <p>口径：point_id 指明要判的指标，op_operator + condition_value 指明比较方式。
+ * <p>规则与点位通过 sgai-alarm 服务（Feign）读取，命中后调 sgai-alarm 的 record/addDevice 生成记录
+ * （频率窗口由 sgai-alarm 在生成记录时判断，本任务不再重复判定）。</p>
+ * <p>取值来源：{@code lighting_circuit} 与 {@code lighting_box_telemetry}（照明业务表，仍在本地）。</p>
+ * <p>口径：point_id 是指标编码（见 {@link AlarmPointCode}），op_operator + condition_value 指明比较方式。
  * 指标值为空或为 0 时不参与判定（视为无数据，避免离线被误判成越限）。</p>
  */
 @Slf4j
@@ -41,9 +39,17 @@ public class AlarmDetectionJob {
     /** 扫描空间：北区公区 */
     private static final String SPACE_BQ = "903";
 
-    private final AlarmRulesMapper rulesMapper;
-    private final AlarmRulePointMapper rulePointMapper;
-    private final AlarmRecordMapper recordMapper;
+    /** 电流/电压的合理量程。生产历史里出现过 131351.3、-131351.3 这类脏值，
+     * 不过滤会把"电流很小"误判成开路、把"关闭时有电流"误判成粘连。 */
+    private static final double CURRENT_MIN = 0d;
+    private static final double CURRENT_MAX = 500d;
+    private static final double VOLTAGE_MIN = 0d;
+    private static final double VOLTAGE_MAX = 300d;
+
+    /** "=" / "!=" 判等容差：采集值常带浮点量化噪声，容差远小于状态量整数间隔，不影响区分 */
+    private static final double EQUALS_TOLERANCE = 0.0001d;
+
+    private final AlarmRemoteService alarmRemoteService;
     private final ILightingCircuitService circuitService;
     private final ILightingAreaService areaService;
     private final ILightingBoxTelemetryService boxTelemetryService;
@@ -58,22 +64,11 @@ public class AlarmDetectionJob {
     }
 
     private void detect() {
-        List<AlarmRules> rules = rulesMapper.selectList(new LambdaQueryWrapper<AlarmRules>()
-                .eq(AlarmRules::getEnabledStatus, AlarmRules.ENABLED_STATUS_ENABLE));
+        // 启用规则 + 点位（走 sgai-alarm）
+        List<AlarmRules> rules = alarmRemoteService.listEnabledRulesWithPoints();
         if (rules == null || rules.isEmpty()) {
             return;
         }
-        List<AlarmRulePoint> points = rulePointMapper.selectList(new LambdaQueryWrapper<AlarmRulePoint>()
-                .in(AlarmRulePoint::getAlarmRuleId,
-                        rules.stream().map(AlarmRules::getId).collect(Collectors.toList())));
-        if (points == null || points.isEmpty()) {
-            return;
-        }
-        Map<Long, AlarmRules> ruleMap = rules.stream()
-                .collect(Collectors.toMap(AlarmRules::getId, Function.identity(), (a, b) -> a));
-        Map<Long, List<AlarmRulePoint>> pointMap = points.stream()
-                .filter(p -> p.getAlarmRuleId() != null)
-                .collect(Collectors.groupingBy(AlarmRulePoint::getAlarmRuleId));
 
         List<LightingArea> areas = areaService.list(new LambdaQueryWrapper<LightingArea>()
                 .eq(LightingArea::getSpace, SPACE_BQ));
@@ -104,13 +99,13 @@ public class AlarmDetectionJob {
         }
 
         int hitCount = 0;
-        for (Map.Entry<Long, List<AlarmRulePoint>> entry : pointMap.entrySet()) {
-            AlarmRules rule = ruleMap.get(entry.getKey());
-            if (rule == null) {
+        for (AlarmRules rule : rules) {
+            List<AlarmRulePoint> points = rule.getPoints();
+            if (points == null || points.isEmpty()) {
                 continue;
             }
-            for (AlarmRulePoint point : entry.getValue()) {
-                if (point.getDeviceId() == null || StringUtils.isBlank(point.getPointId())) {
+            for (AlarmRulePoint point : points) {
+                if (point.getDeviceId() == null || point.getPointId() == null) {
                     continue;
                 }
                 String targetType = StringUtils.isBlank(point.getTargetType()) ? "circuit" : point.getTargetType();
@@ -153,30 +148,15 @@ public class AlarmDetectionJob {
                 if (!compare(value, point.getOperator(), point.getConditionValue())) {
                     continue;
                 }
-                if (existsInFrequencyWindow(rule, point)) {
-                    continue;
-                }
                 createRecord(rule, point, circuit, area, value, targetName);
                 hitCount++;
             }
         }
         if (hitCount > 0) {
-            log.info("【报警判定】本轮新增报警 {} 条（启用规则 {} 条，点位 {} 条）",
-                    hitCount, rules.size(), points.size());
+            log.info("【报警判定】本轮命中 {} 条（启用规则 {} 条），已提交 sgai-alarm 生成记录",
+                    hitCount, rules.size());
         }
     }
-
-    /**
-     * 读取指标值。指标名为空或无数据时返回 null。
-     */
-    /**
-     * 电流/电压的合理量程。生产历史里出现过 131351.3、-131351.3 这类脏值，
-     * 不过滤会把"电流很小"误判成开路、把"关闭时有电流"误判成粘连。
-     */
-    private static final double CURRENT_MIN = 0d;
-    private static final double CURRENT_MAX = 500d;
-    private static final double VOLTAGE_MIN = 0d;
-    private static final double VOLTAGE_MAX = 300d;
 
     /**
      * 量程外返回 null（等同"本点位无有效数据"，判定时跳过）。
@@ -188,21 +168,24 @@ public class AlarmDetectionJob {
         return v;
     }
 
-    private Double metric(LightingCircuit circuit, LightingBoxTelemetry box, String pointId) {
-        switch (pointId) {
-            case "current":
+    private Double metric(LightingCircuit circuit, LightingBoxTelemetry box, Long pointId) {
+        if (pointId == null) {
+            return null;
+        }
+        switch (pointId.intValue()) {
+            case AlarmPointCode.CURRENT:
                 return sanitize(circuit.getElectricCurrent(), CURRENT_MIN, CURRENT_MAX);
-            case "voltage":
+            case AlarmPointCode.VOLTAGE:
                 return circuit.getVoltage();
-            case "voltage_a":
+            case AlarmPointCode.VOLTAGE_A:
                 return box == null ? null : sanitize(box.getVoltageA(), VOLTAGE_MIN, VOLTAGE_MAX);
-            case "voltage_b":
+            case AlarmPointCode.VOLTAGE_B:
                 return box == null ? null : sanitize(box.getVoltageB(), VOLTAGE_MIN, VOLTAGE_MAX);
-            case "voltage_c":
+            case AlarmPointCode.VOLTAGE_C:
                 return box == null ? null : sanitize(box.getVoltageC(), VOLTAGE_MIN, VOLTAGE_MAX);
-            case "rated_current":
+            case AlarmPointCode.RATED_CURRENT:
                 return circuit.getRatedElectricCurrent();
-            case "current_ratio": {
+            case AlarmPointCode.CURRENT_RATIO: {
                 Double current = circuit.getElectricCurrent();
                 Double rated = circuit.getRatedElectricCurrent();
                 if (current == null || rated == null || rated == 0d) {
@@ -218,22 +201,22 @@ public class AlarmDetectionJob {
     /**
      * 电箱级指标（target_type=box）：电压取箱遥测，不再依赖回路。
      */
-    private Double boxMetric(LightingBoxTelemetry box, String pointId) {
-        if (box == null) {
+    private Double boxMetric(LightingBoxTelemetry box, Long pointId) {
+        if (box == null || pointId == null) {
             return null;
         }
-        switch (pointId) {
-            case "voltage_a":
+        switch (pointId.intValue()) {
+            case AlarmPointCode.VOLTAGE_A:
                 return sanitize(box.getVoltageA(), VOLTAGE_MIN, VOLTAGE_MAX);
-            case "voltage_b":
+            case AlarmPointCode.VOLTAGE_B:
                 return sanitize(box.getVoltageB(), VOLTAGE_MIN, VOLTAGE_MAX);
-            case "voltage_c":
+            case AlarmPointCode.VOLTAGE_C:
                 return sanitize(box.getVoltageC(), VOLTAGE_MIN, VOLTAGE_MAX);
-            case "active_power":
+            case AlarmPointCode.ACTIVE_POWER:
                 return box.getActivePower();
-            case "power_factor":
+            case AlarmPointCode.POWER_FACTOR:
                 return box.getPowerFactor();
-            case "total_energy":
+            case AlarmPointCode.TOTAL_ENERGY:
                 return box.getTotalEnergy();
             default:
                 return null;
@@ -251,7 +234,8 @@ public class AlarmDetectionJob {
             log.warn("【报警判定】阈值非法：{}", conditionValue);
             return false;
         }
-        switch (operator) {
+        String op = normalizeOperator(operator);
+        switch (op) {
             case ">":
                 return value > condition;
             case ">=":
@@ -261,84 +245,94 @@ public class AlarmDetectionJob {
             case "<=":
                 return value <= condition;
             case "=":
-                return value == condition;
+                // 浮点采集值精确相等几乎不命中，按容差比较（对齐会展 sgai-alarm 改造后的判定口径）
+                return Math.abs(value - condition) <= EQUALS_TOLERANCE;
             case "!=":
-                return value != condition;
+                return Math.abs(value - condition) > EQUALS_TOLERANCE;
             default:
+                log.warn("【报警判定】未知运算符，跳过判定：{}", operator);
                 return false;
         }
     }
 
     /**
-     * 频率控制：同一规则点位在频率窗口内已存在记录则不再生成。
+     * 归一化比较运算符：去首尾空格、全角转半角、==/=== 归一为 =（兼容不同来源录入的写法）
      */
-    private boolean existsInFrequencyWindow(AlarmRules rule, AlarmRulePoint point) {
-        Integer frequency = rule.getFrequency();
-        String unit = rule.getFrequencyUnit();
-        if (frequency == null || StringUtils.isBlank(unit)) {
-            return false;
+    private String normalizeOperator(String operator) {
+        if (operator == null) {
+            return "";
         }
-        LocalDateTime now = LocalDateTime.now();
-        LocalDateTime from;
-        switch (unit) {
-            case "s":
-                from = now.minusSeconds(frequency);
-                break;
-            case "m":
-                from = now.minusMinutes(frequency);
-                break;
-            case "h":
-                from = now.minusHours(frequency);
-                break;
-            case "d":
-                from = now.minusDays(frequency);
-                break;
-            default:
-                return false;
-        }
-        Long count = recordMapper.selectCount(new LambdaQueryWrapper<AlarmRecord>()
-                .eq(AlarmRecord::getAlarmRulePointId, point.getId())
-                .gt(AlarmRecord::getAlarmTime, from));
-        return count != null && count > 0;
+        return operator.trim()
+                .replace('＝', '=')
+                .replace('＞', '>')
+                .replace('＜', '<')
+                .replace("≥", ">=")
+                .replace("≤", "<=")
+                .replace("≠", "!=")
+                .replace("===", "=")
+                .replace("==", "=");
     }
 
+    /**
+     * 生成报警记录：device/rule/point/value 交给 sgai-alarm 组装并落库（内容格式与原先一致）。
+     */
     private void createRecord(AlarmRules rule, AlarmRulePoint point,
                               LightingCircuit circuit, LightingArea area, Double value, String targetName) {
-        String categoryName = rule.getAlarmCategoryName() == null ? "" : rule.getAlarmCategoryName();
-        String deviceName = circuit != null ? circuit.getCircuitName()
-                : (StringUtils.isBlank(targetName) ? String.valueOf(point.getDeviceId()) : targetName);
-        Long deviceId = circuit != null ? circuit.getId() : point.getDeviceId();
-        Long spaceId = circuit != null ? circuit.getAreaId() : (area == null ? null : area.getId());
-        String content = String.format("%s,%s,%s,%s，条件：%s，阈值：%s，异常值：%s",
-                deviceName,
-                point.getPointName() == null ? point.getPointId() : point.getPointName(),
-                area == null ? "" : area.getAreaName(),
-                categoryName,
-                point.getOperator(),
-                point.getConditionValue(),
-                value);
-        AlarmRecord record = new AlarmRecord();
-        record.setAlarmRuleId(rule.getId());
-        record.setAlarmRulePointId(point.getId());
-        record.setDeviceId(deviceId);
-        record.setDeviceName(deviceName);
-        record.setSpaceId(spaceId);
-        record.setSpaceName(area == null ? null : area.getAreaName());
-        record.setAlarmContent(content);
-        record.setAlarmTime(LocalDateTime.now());
-        record.setAlarmCategoryId(rule.getAlarmCategoryId());
-        record.setAlarmCategoryName(rule.getAlarmCategoryName());
-        record.setAlarmLevelId(rule.getAlarmLevelId());
-        record.setAlarmLevelName(rule.getAlarmLevelName());
-        record.setAlarmLevelColor(rule.getAlarmLevelColor());
-        record.setPointId(point.getPointId());
-        record.setPointName(point.getPointName());
-        record.setTimeGranularity(point.getTimeGranularity());
-        record.setAlarmValue(String.valueOf(value));
-        record.setConditionValue(point.getConditionValue());
-        record.setOperator(point.getOperator());
-        record.setAlarmStatus(AlarmRecord.ALARM_STATUS_UNTREATED);
-        record.setCreateTime(LocalDateTime.now());
-        recordMapper.insert(record);
+        try {
+            String deviceName = circuit != null ? circuit.getCircuitName()
+                    : (StringUtils.isBlank(targetName) ? String.valueOf(point.getDeviceId()) : targetName);
+            Long deviceId = circuit != null ? circuit.getId() : point.getDeviceId();
+            Long spaceId = area == null ? null : area.getId();
+            String spaceName = area == null ? null : area.getAreaName();
+
+            Map<String, Object> device = new HashMap<>();
+            device.put("id", deviceId);
+            device.put("deviceName", deviceName);
+            device.put("spaceId", spaceId);
+            device.put("spaceName", spaceName);
+
+            Map<String, Object> ruleMap = new HashMap<>();
+            ruleMap.put("id", rule.getId());
+            ruleMap.put("ruleCode", rule.getRuleCode());
+            ruleMap.put("ruleName", rule.getRuleName());
+            ruleMap.put("alarmCategoryId", rule.getAlarmCategoryId());
+            ruleMap.put("alarmCategoryName", rule.getAlarmCategoryName());
+            ruleMap.put("alarmLevelId", rule.getAlarmLevelId());
+            ruleMap.put("alarmLevelName", rule.getAlarmLevelName());
+            ruleMap.put("alarmLevelColor", rule.getAlarmLevelColor());
+            ruleMap.put("frequency", rule.getFrequency());
+            ruleMap.put("frequencyUnit", rule.getFrequencyUnit());
+            ruleMap.put("pointType", rule.getPointType());
+
+            String pointName = point.getPointName();
+            if (StringUtils.isBlank(pointName)) {
+                pointName = AlarmPointCode.nameOf(point.getPointId());
+            }
+            if (StringUtils.isBlank(pointName)) {
+                pointName = String.valueOf(point.getPointId());
+            }
+            Map<String, Object> pointMap = new HashMap<>();
+            pointMap.put("id", point.getId());
+            pointMap.put("alarmRuleId", point.getAlarmRuleId());
+            pointMap.put("deviceId", point.getDeviceId());
+            pointMap.put("deviceName", point.getDeviceName());
+            pointMap.put("pointId", point.getPointId());
+            pointMap.put("pointName", pointName);
+            pointMap.put("timeGranularity", point.getTimeGranularity());
+            pointMap.put("operator", point.getOperator());
+            pointMap.put("conditionValue", point.getConditionValue());
+            pointMap.put("targetType", point.getTargetType());
+            pointMap.put("requireStatus", point.getRequireStatus());
+
+            Map<String, Object> body = new HashMap<>();
+            body.put("device", device);
+            body.put("rule", ruleMap);
+            body.put("point", pointMap);
+            body.put("value", String.valueOf(value));
+
+            alarmRemoteService.recordAddDevice(body);
+        } catch (Exception e) {
+            log.error("【报警判定】生成报警记录失败，规则id：{}，点位id：{}，值：{}", rule.getId(), point.getId(), value, e);
+        }
     }
 }

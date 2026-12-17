@@ -14,7 +14,7 @@ import java.time.LocalDateTime;
 
 /**
  * 报警规则点位（报警条件）
- * <p>照明侧：device_id = 回路id，point_id = 指标名（current / voltage_a / voltage_b / voltage_c / status）</p>
+ * <p>照明侧：device_id = 回路id 或 电箱遥测id，point_id = 指标编码（见 AlarmPointCode），point_name = 指标中文名</p>
  */
 @Data
 @TableName("alarm_rule_point")
@@ -32,7 +32,8 @@ public class AlarmRulePoint {
 
     private String deviceName;
 
-    private String pointId;
+    /** 指标编码（BIGINT，见 AlarmPointCode；与 sgai-alarm 的 point_id 类型保持一致） */
+    private Long pointId;
 
     private String pointName;
 
