@@ -29,7 +29,7 @@ public class AlarmCategory {
 
     private String alarmCategoryCode;
 
-    private Integer sortNo;
+    private Integer sort;
 
     private String status;
 

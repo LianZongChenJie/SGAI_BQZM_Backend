@@ -31,7 +31,7 @@ public class AlarmLevel {
 
     private String alarmLevelColor;
 
-    private Integer sortNo;
+    private Integer sort;
 
     private String status;
 
