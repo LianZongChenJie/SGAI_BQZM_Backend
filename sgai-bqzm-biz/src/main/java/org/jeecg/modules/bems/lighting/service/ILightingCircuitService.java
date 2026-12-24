@@ -6,6 +6,7 @@ import org.jeecg.modules.bems.lighting.dto.LightingCircuitQueryDto;
 import org.jeecg.modules.bems.lighting.entity.LightingCircuit;
 
 import javax.servlet.http.HttpServletResponse;
+import java.time.LocalDateTime;
 
 public interface ILightingCircuitService extends IService<LightingCircuit> {
 
@@ -42,8 +43,13 @@ public interface ILightingCircuitService extends IService<LightingCircuit> {
     void updateElectricCurrent(Long id, Double electricCurrent);
 
     /**
-     * 记录回路控制操作人/操作时间（区域全开/全关、一键全开/全关等批量控制时调用；
-     * 不改变回路状态与开关时间，状态以设备回传为准）
+     * 记录一次控制指令的待确认操作人/操作时间（存 Redis，带过期时间）。
+     * 不会立即更新回路；只有设备回传状态真正变化时才回填到回路，控制失败/无回传不更新。
+     *
+     * @param circuit     目标回路（读取 id 与当前状态）
+     * @param targetStatus 指令目标状态：开启/关闭
+     * @param operatorBy  操作人
+     * @param operatorTime 操作时间（下发指令时间）
      */
-    void recordControlOperator(LightingCircuit circuit, String operatorBy);
+    void recordPendingControl(LightingCircuit circuit, String targetStatus, String operatorBy, LocalDateTime operatorTime);
 }

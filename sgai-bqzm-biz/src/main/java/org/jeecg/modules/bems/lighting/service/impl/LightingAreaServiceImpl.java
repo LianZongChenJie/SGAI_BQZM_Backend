@@ -844,6 +844,27 @@ public class LightingAreaServiceImpl extends ServiceImpl<LightingAreaMapper, Lig
             throw new JeecgBootException("区域不存在");
         }
 
+        // 设置本次操作人（异步场景无 Shiro 上下文时使用默认用户）
+        String operationBy = "照明计划";
+        try {
+            org.jeecg.common.system.vo.LoginUser sysUser = (org.jeecg.common.system.vo.LoginUser) org.apache.shiro.SecurityUtils.getSubject().getPrincipal();
+            if (sysUser != null) {
+                operationBy = sysUser.getUsername();
+            }
+        } catch (Exception e) {
+            // 异步场景中SecurityManager不可用，使用默认用户
+        }
+        // 下发前先记录区域下各回路的待确认操作人/操作时间（Redis）：设备回传状态真正变化后才落库
+        String targetStatus = type ? LightingCircuit.STATUS_ON : LightingCircuit.STATUS_OFF;
+        LocalDateTime controlTime = LocalDateTime.now();
+        List<LightingCircuit> circuitList = circuitService.list(
+                new LambdaQueryWrapper<LightingCircuit>().eq(LightingCircuit::getAreaId, id));
+        if (CollectionUtil.isNotEmpty(circuitList)) {
+            for (LightingCircuit circuit : circuitList) {
+                circuitService.recordPendingControl(circuit, targetStatus, operationBy, controlTime);
+            }
+        }
+
         // 1号馆（space=902）走新的MQ转发通道，不走老的KNX
         if("902".equals(area.getSpace())){
             control1hg(area, type);
@@ -882,29 +903,15 @@ public class LightingAreaServiceImpl extends ServiceImpl<LightingAreaMapper, Lig
         areaLog.setOperationTime(LocalDateTime.now());
         areaLog.setOperationType(operationType);
         String operatorType = lightingOperationLogService.resolveOperatorType(parentId);
-        // 设置操作人
-        String operationBy = "照明计划";
-        try {
-            org.jeecg.common.system.vo.LoginUser sysUser = (org.jeecg.common.system.vo.LoginUser) org.apache.shiro.SecurityUtils.getSubject().getPrincipal();
-            if (sysUser != null) {
-                operationBy = sysUser.getUsername();
-            }
-        } catch (Exception e) {
-            // 异步场景中SecurityManager不可用，使用默认用户
-        }
         areaLog.setOperationBy(operationBy);
         areaLog.setOperatorType(operatorType);
         lightingOperationLogService.save(areaLog);
 
-        // 查询区域下所有回路，记录回路子日志
-        List<LightingCircuit> circuitList = circuitService.list(
-                new LambdaQueryWrapper<LightingCircuit>().eq(LightingCircuit::getAreaId, id));
+        // 记录回路子日志（circuitList 与待确认操作人使用同一份查询结果）
         if (CollectionUtil.isNotEmpty(circuitList)) {
             List<LightingOperationLog> childLogs = new java.util.ArrayList<>();
             String circuitOpType = type ? "回路开启" : "回路关闭";
             for (LightingCircuit circuit : circuitList) {
-                // 记录回路操作人/操作时间（区域全开/全关不改变回路状态，状态以设备回传为准）
-                circuitService.recordControlOperator(circuit, operationBy);
                 LightingOperationLog childLog = new LightingOperationLog();
                 childLog.setLogType(LightingOperationLog.LOG_TYPE_CIRCUIT);
                 childLog.setParentId(areaLog.getId());

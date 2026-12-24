@@ -2,6 +2,7 @@ package org.jeecg.modules.bems.lighting.service.impl;
 
 import cn.hutool.core.date.LocalDateTimeUtil;
 import com.alibaba.cloud.commons.lang.StringUtils;
+import com.alibaba.fastjson.JSONObject;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.baomidou.mybatisplus.core.metadata.IPage;
@@ -12,6 +13,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.shiro.SecurityUtils;
 import org.jeecg.common.exception.JeecgBootException;
 import org.jeecg.common.system.vo.LoginUser;
+import org.jeecg.common.util.RedisUtil;
 import org.jeecg.modules.bems.lighting.dto.LightingCircuitExportDto;
 import org.jeecg.modules.bems.lighting.dto.LightingCircuitQueryDto;
 import org.jeecg.modules.bems.lighting.entity.LightingCircuit;
@@ -60,6 +62,14 @@ public class LightingCircuitServiceImpl extends ServiceImpl<CircuitMapper, Light
     private final ILightingOperationLogService lightingOperationLogService;
 
     private final LightingSendService sendService;
+
+    private final RedisUtil redisUtil;
+
+    /** 回路控制待确认操作人缓存前缀（key = 前缀 + 回路ID + ":on/:off"） */
+    private static final String PENDING_CONTROL_KEY_PREFIX = "lighting:circuit:pending:";
+
+    /** 控制指令下发后等待设备状态回传确认的有效期（秒），超时不再把后续状态变化归因到该指令 */
+    private static final long PENDING_CONTROL_TTL_SECONDS = 10 * 60L;
 
     /** 用于"查不到任何允许的区域"时让查询必然为空（area_id 不会是 -1） */
     private static final long NO_MATCH_AREA_ID = -1L;
@@ -290,20 +300,40 @@ public class LightingCircuitServiceImpl extends ServiceImpl<CircuitMapper, Light
     }
 
     /**
-     * 记录回路控制操作人/操作时间（区域全开/全关等批量控制调用，不改变回路状态与开关时间）
+     * 记录一次控制指令的待确认操作人/操作时间（写入 Redis，带过期时间，不立即更新回路）。
+     * 只有设备回传状态真正发生变化时（{@link #applyStatus}）才消费并回填到回路；
+     * 控制失败/设备不回传时缓存自然过期，不更新操作人/操作时间。
      */
     @Override
-    public void recordControlOperator(LightingCircuit circuit, String operatorBy) {
+    public void recordPendingControl(LightingCircuit circuit, String targetStatus, String operatorBy, LocalDateTime operatorTime) {
         if (circuit == null || circuit.getId() == null) {
             return;
         }
-        // 只定向更新操作人/操作时间：整实体 updateById 会把调用方读取时的旧快照（状态、开关时间）一起回写，
-        // 批量控制循环里若期间收到 MQ 状态回传，就会把新状态覆盖回去
-        super.update(new LambdaUpdateWrapper<LightingCircuit>()
-                .eq(LightingCircuit::getId, circuit.getId())
-                .set(LightingCircuit::getOperatorBy,
-                        operatorBy != null && !operatorBy.isEmpty() ? operatorBy : currentOperator())
-                .set(LightingCircuit::getOperatorTime, LocalDateTime.now()));
+        if (!LightingCircuit.STATUS_ON.equals(targetStatus) && !LightingCircuit.STATUS_OFF.equals(targetStatus)) {
+            return;
+        }
+        String key = pendingControlKey(circuit.getId(), targetStatus);
+        try {
+            // 当前已经是目标状态：不会产生状态变化回传，不记录待确认；顺手清掉该方向的旧缓存
+            if (targetStatus.equals(circuit.getStatus())) {
+                redisUtil.del(key);
+                return;
+            }
+            String actualOperator = operatorBy != null && !operatorBy.trim().isEmpty() ? operatorBy.trim() : currentOperator();
+            LocalDateTime actualTime = operatorTime != null ? operatorTime : LocalDateTime.now();
+            JSONObject pending = new JSONObject();
+            pending.put("operatorBy", actualOperator);
+            pending.put("operatorTime", actualTime.toString());
+            redisUtil.set(key, pending.toJSONString(), PENDING_CONTROL_TTL_SECONDS);
+        } catch (Exception e) {
+            // 缓存失败不影响控制指令下发，只是设备回传时无法回填操作人
+            log.warn("记录回路待确认控制信息失败：circuitId={}, targetStatus={}", circuit.getId(), targetStatus, e);
+        }
+    }
+
+    private String pendingControlKey(Long circuitId, String targetStatus) {
+        return PENDING_CONTROL_KEY_PREFIX + circuitId + ":" +
+                (LightingCircuit.STATUS_ON.equals(targetStatus) ? "on" : "off");
     }
 
     /**
@@ -321,8 +351,12 @@ public class LightingCircuitServiceImpl extends ServiceImpl<CircuitMapper, Light
             circuit.setAllDuration(duration);
             return;
         }
-        // 历史脏数据兜底（出参不落库）：关闭时间早于开启时间说明是上一周期残留值，不再展示
-        if (circuit.getClosingTime() != null && circuit.getClosingTime().isBefore(start)) {
+        // 历史脏数据兜底（仅出参不落库）：
+        // - 开启态一律不展示关闭时间（残留的关闭时间只要晚于开启时间就躲过原来的倒挂判断）
+        // - 关闭态关闭时间早于开启时间，说明是上一周期残留，也不再展示
+        if (LightingCircuit.STATUS_ON.equals(circuit.getStatus())) {
+            circuit.setClosingTime(null);
+        } else if (circuit.getClosingTime() != null && circuit.getClosingTime().isBefore(start)) {
             circuit.setClosingTime(null);
         }
         if (LightingCircuit.STATUS_ON.equals(circuit.getStatus())) {
@@ -342,27 +376,64 @@ public class LightingCircuitServiceImpl extends ServiceImpl<CircuitMapper, Light
      * 幂等规则：
      * - 开启：仅当未记录开启时间或当前处于关闭状态时才刷新开启时间，避免周期状态上报刷新导致时长失真
      * - 关闭：本周期已结算（closing_time 非空）时不再处理，重复关闭消息不会重复累计时长、也不会刷新关闭时间
+     * - 操作人/操作时间：仅当状态确实发生变化时，消费该方向的待确认控制缓存并随状态同条 UPDATE 落库；
+     *   控制未成功（设备无回传/目标状态未变）不更新操作人/操作时间
      */
     @Override
     public void applyStatus(LightingCircuit circuit, String status) {
         if (circuit == null || circuit.getId() == null) {
             return;
         }
-        applyStatusFields(circuit, status, LocalDateTime.now());
-        persistStatusFields(circuit);
+        String oldStatus = circuit.getStatus();
+        applyStatusFields(circuit, status, oldStatus, LocalDateTime.now());
+        // 只有设备回传导致状态真正变化，才算最近一次控制成功：消费该方向的待确认操作人/时间
+        boolean operatorApplied = false;
+        if (!Objects.equals(oldStatus, status)) {
+            operatorApplied = applyPendingControl(circuit, status);
+        }
+        persistStatusFields(circuit, operatorApplied);
     }
 
     /**
-     * 只落库状态相关的 4 个字段（status / start_time / closing_time / all_duration）。
+     * 状态变化回传时消费待确认的操作人/操作时间；无缓存（如设备遥控/外部变化）时不改操作人字段。
+     */
+    private boolean applyPendingControl(LightingCircuit circuit, String status) {
+        String key = pendingControlKey(circuit.getId(), status);
+        try {
+            Object raw = redisUtil.get(key);
+            if (raw == null) {
+                return false;
+            }
+            redisUtil.del(key);
+            JSONObject pending = JSONObject.parseObject(String.valueOf(raw));
+            if (pending == null) {
+                return false;
+            }
+            String operatorBy = pending.getString("operatorBy");
+            String operatorTime = pending.getString("operatorTime");
+            if (operatorBy == null || operatorBy.trim().isEmpty() || operatorTime == null || operatorTime.trim().isEmpty()) {
+                return false;
+            }
+            circuit.setOperatorBy(operatorBy);
+            circuit.setOperatorTime(LocalDateTime.parse(operatorTime));
+            return true;
+        } catch (Exception e) {
+            log.warn("读取回路待确认控制信息失败，忽略本次操作人更新：circuitId={}, status={}", circuit.getId(), status, e);
+            return false;
+        }
+    }
+
+    /**
+     * 只落库状态相关的 4 个字段（status / start_time / closing_time / all_duration）；
+     * withOperator=true 时在同一 UPDATE 里回填操作人/操作时间（趁设备回传确认成功时写入）。
      * <p>
      * 不用整实体 updateById：它会把调用方查库时的旧快照里的所有非 null 字段（electric_current、
-     * comstat、operator_by 等）一起回写，并发链路（如 DataType=1 电流消息、Web 控制）刚写入的新值
-     * 会被旧快照覆盖。2026-10-28 与 recordControlOperator 的修复属同一类问题。
+     * comstat 等）一起回写，并发链路（如 DataType=1 电流消息）刚写入的新值会被旧快照覆盖。
      * <p>
      * closing_time 为 null 时必须用 setSql 写字面量：常规 .set(...) 传 null 在达梦驱动上易报
      * "无效的列类型"；updateById 则因 NOT_NULL 策略直接丢弃该字段。
      */
-    private void persistStatusFields(LightingCircuit circuit) {
+    private void persistStatusFields(LightingCircuit circuit, boolean withOperator) {
         LambdaUpdateWrapper<LightingCircuit> wrapper = new LambdaUpdateWrapper<LightingCircuit>()
                 .eq(LightingCircuit::getId, circuit.getId())
                 .set(LightingCircuit::getStatus, circuit.getStatus());
@@ -377,12 +448,20 @@ public class LightingCircuitServiceImpl extends ServiceImpl<CircuitMapper, Light
         if (circuit.getAllDuration() != null) {
             wrapper.set(LightingCircuit::getAllDuration, circuit.getAllDuration());
         }
+        if (withOperator) {
+            if (circuit.getOperatorBy() != null) {
+                wrapper.set(LightingCircuit::getOperatorBy, circuit.getOperatorBy());
+            }
+            if (circuit.getOperatorTime() != null) {
+                wrapper.set(LightingCircuit::getOperatorTime, circuit.getOperatorTime());
+            }
+        }
         super.update(wrapper);
     }
 
     /**
      * 开启时显式清空 closing_time（仅用于 mqControl 的"状态未变"分支；
-     * 状态变化时由 {@link #persistStatusFields} 在同一条 UPDATE 里一并处理）。
+     * 状态变化时由 {@link #persistStatusFields(LightingCircuit, boolean)} 在同一条 UPDATE 里一并处理）。
      * updateById 走 MyBatis-Plus 默认 NOT_NULL 更新策略，null 字段不会进入 UPDATE 语句，
      * applyStatusFields 里 setClosingTime(null) 实际是空操作，会导致关闭时间残留上一周期的值
      * （表现为"关闭时间早于开启时间"，且该回路之后再也不更新关闭时间、不累加时长）。
@@ -403,10 +482,14 @@ public class LightingCircuitServiceImpl extends ServiceImpl<CircuitMapper, Light
     /**
      * 根据开关状态维护回路的开启时间、关闭时间、开启总时长（不落库，由调用方保存）
      */
-    private void applyStatusFields(LightingCircuit circuit, String status, LocalDateTime time) {
+    private void applyStatusFields(LightingCircuit circuit, String status, String oldStatus, LocalDateTime time) {
         circuit.setStatus(status);
         if (LightingCircuit.STATUS_ON.equals(status)) {
-            if (circuit.getStartTime() == null || circuit.getClosingTime() != null) {
+            // 真正从非开启状态切到开启，或缺少开启时间、残留关闭时间：都按进入新周期处理，重置开启时间。
+            // 只判断 startTime/closingTime 不够：历史脏数据（状态关闭但 closing_time 为空）切到开启时会沿用旧
+            // start_time，之后关闭结算的周期时长会虚增
+            if (!LightingCircuit.STATUS_ON.equals(oldStatus) || circuit.getStartTime() == null
+                    || circuit.getClosingTime() != null) {
                 circuit.setStartTime(time);
             }
             circuit.setClosingTime(null);
@@ -434,16 +517,12 @@ public class LightingCircuitServiceImpl extends ServiceImpl<CircuitMapper, Light
     }
 
     /**
-     * 控制指令发出后只记录回路的操作人、操作时间：
-     * 状态、开启时间、关闭时间、开启总时长一律不改，完全以设备回传为准（见 applyStatus）。
-     * 指令是否真正执行、何时执行，由 MQ 回传状态时落库；设备不回传则保持原状态。
+     * 控制指令下发前，记录本次待确认的操作人/操作时间（先写缓存再发消息，避免设备回传太快时读不到）。
+     * 不直接改回路字段；设备回传状态变化后才落库，控制失败/无回传则缓存过期作废。
      */
-    private void updateControlInfo(LightingCircuit circuit) {
-        // 只定向更新操作人/操作时间，避免整实体回写把期间收到的 MQ 状态/开关时间覆盖回旧快照
-        super.update(new LambdaUpdateWrapper<LightingCircuit>()
-                .eq(LightingCircuit::getId, circuit.getId())
-                .set(LightingCircuit::getOperatorBy, currentOperator())
-                .set(LightingCircuit::getOperatorTime, LocalDateTime.now()));
+    private void recordPendingBeforeControl(LightingCircuit circuit, boolean open) {
+        recordPendingControl(circuit, open ? LightingCircuit.STATUS_ON : LightingCircuit.STATUS_OFF,
+                currentOperator(), LocalDateTime.now());
     }
 
     /**
@@ -546,6 +625,7 @@ public class LightingCircuitServiceImpl extends ServiceImpl<CircuitMapper, Light
             return;
         }
 
+        recordPendingBeforeControl(data, type);
         if(type){
             service.circuitOpen(area.getSpace(),area.getAreaCode(),data.getCircuitCode());
             lightingOperationLogService.saveLog(LightingOperationLog.LOG_TYPE_CIRCUIT, parentId, LightingOperationLog.REL_TYPE_CIRCUIT, id, area.getAreaName() + "-" + data.getCircuitName(), LocalDateTime.now(), "回路开启");
@@ -553,8 +633,6 @@ public class LightingCircuitServiceImpl extends ServiceImpl<CircuitMapper, Light
             service.circuitClose(area.getSpace(),area.getAreaCode(),data.getCircuitCode());
             lightingOperationLogService.saveLog(LightingOperationLog.LOG_TYPE_CIRCUIT, parentId, LightingOperationLog.REL_TYPE_CIRCUIT, id, area.getAreaName() + "-" + data.getCircuitName(), LocalDateTime.now(), "回路关闭");
         }
-        // 只记录操作人/操作时间（状态与开关时间以设备回传为准）
-        updateControlInfo(data);
     }
 
     /**
@@ -572,15 +650,13 @@ public class LightingCircuitServiceImpl extends ServiceImpl<CircuitMapper, Light
         log.info("【1号馆】回路控制：circuitName={}, 操作={}, circuitCode={}",
                 circuit.getCircuitName(), operName, circuitCode);
 
+        recordPendingBeforeControl(circuit, type);
         sendService.send1hgControl(circuitCode, value);
 
         lightingOperationLogService.saveLog(LightingOperationLog.LOG_TYPE_CIRCUIT, parentId,
                 LightingOperationLog.REL_TYPE_CIRCUIT, circuit.getId(),
                 area.getAreaName() + "-" + circuit.getCircuitName(),
                 LocalDateTime.now(), operName);
-
-        // 只记录操作人/操作时间（状态与开关时间以设备回传为准）
-        updateControlInfo(circuit);
     }
 
     /**
@@ -598,15 +674,13 @@ public class LightingCircuitServiceImpl extends ServiceImpl<CircuitMapper, Light
         log.info("【北区】回路控制：circuitName={}, 操作={}, circuitCode={}",
                 circuit.getCircuitName(), operName, circuitCode);
 
+        recordPendingBeforeControl(circuit, type);
         sendService.sendBqControl(circuitCode, value);
 
         lightingOperationLogService.saveLog(LightingOperationLog.LOG_TYPE_CIRCUIT, parentId,
                 LightingOperationLog.REL_TYPE_CIRCUIT, circuit.getId(),
                 area.getAreaName() + "-" + circuit.getCircuitName(),
                 LocalDateTime.now(), operName);
-
-        // 只记录操作人/操作时间（状态与开关时间以设备回传为准）
-        updateControlInfo(circuit);
     }
 
     /**
@@ -625,15 +699,13 @@ public class LightingCircuitServiceImpl extends ServiceImpl<CircuitMapper, Light
         log.info("【904】回路控制：circuitName={}, 操作={}, circuitCode={}",
                 circuit.getCircuitName(), operName, circuitCode);
 
+        recordPendingBeforeControl(circuit, type);
         sendService.send904Control(area.getAreaCode(), circuitCode, value);
 
         lightingOperationLogService.saveLog(LightingOperationLog.LOG_TYPE_CIRCUIT, parentId,
                 LightingOperationLog.REL_TYPE_CIRCUIT, circuit.getId(),
                 area.getAreaName() + "-" + circuit.getCircuitName(),
                 LocalDateTime.now(), operName);
-
-        // 只记录操作人/操作时间（状态与开关时间以设备回传为准）
-        updateControlInfo(circuit);
     }
 
     /**
@@ -656,14 +728,12 @@ public class LightingCircuitServiceImpl extends ServiceImpl<CircuitMapper, Light
         log.info("【四高炉】回路控制：circuitName={}, 操作={}, deviceSn={}, circuitCode={}",
                 circuit.getCircuitName(), operName, areaCode, circuitCode);
 
+        recordPendingBeforeControl(circuit, type);
         sendService.sendSgfControl(areaCode, circuitCode, oper);
 
         lightingOperationLogService.saveLog(LightingOperationLog.LOG_TYPE_CIRCUIT, parentId,
                 LightingOperationLog.REL_TYPE_CIRCUIT, circuit.getId(),
                 area.getAreaName() + "-" + circuit.getCircuitName(),
                 LocalDateTime.now(), operName);
-
-        // 只记录操作人/操作时间（状态与开关时间以设备回传为准）
-        updateControlInfo(circuit);
     }
 }
