@@ -19,7 +19,7 @@
       <param>
         <option name="enabled" value="true" />
         <option name="name" value="spring.application.name" />
-        <option name="value" value="sgai-bqzm-dev-branch" />
+        <option name="value" value="sgai-bqzm" />
       </param>
       <param>
         <option name="enabled" value="true" />
