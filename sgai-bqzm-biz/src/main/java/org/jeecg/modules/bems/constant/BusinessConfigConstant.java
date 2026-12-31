@@ -3,55 +3,11 @@ package org.jeecg.modules.bems.constant;
 public class BusinessConfigConstant {
 
     /**
-     * 照明地块数值
-     * 格式  3/7
+     * 综合预览-统计-待处理报警（按片区配置，后缀拼片区 id）
+     * 例：preview:statistics:pendingAlarm:district:8
+     * 取当前用户数据权限范围内（未配置=全部片区）各片区配置值之和；缺配置或非数字按 0 处理
      */
-    public static final String PREVIEW_STATISTICS_LIGHTING_PLOT_NUM = "preview:statistics:lightingPlotNum";
-    /**
-     * 综合预览-统计-覆盖率
-     * 直接填写数值，格式：100
-     */
-    public static final String PREVIEW_STATISTICS_COVERAGE = "preview:statistics:coverage";
-
-    /**
-     * 综合预览-统计-待处理报警
-     * 待处理报警的数量
-     */
-    public static final String PREVIEW_STATISTICS_PENDING_ALARM = "preview:statistics:pendingAlarm";
-
-    /**
-     * 综合预览-控制-全部地块对应的场景id
-     */
-    public static final String PREVIEW_CONTROL_ALL_AREA_SCENEID = "preview:control:allAreaSceneId";
-
-    /**
-     * 综合预览-控制-全部地块对应的场景id（非 bqzm 角色使用）
-     */
-    public static final String PREVIEW_CONTROL_ALL_AREA_SCENEID_OTHER = "preview:control:allAreaSceneId:other";
-
-
-    /**
-     * 照明地块数值（非 bqzm 角色使用）
-     * 格式  3/7
-     */
-    public static final String PREVIEW_STATISTICS_LIGHTING_PLOT_NUM_OTHER = "preview:statistics:lightingPlotNum:other";
-    /**
-     * 综合预览-统计-覆盖率（非 bqzm 角色使用）
-     * 直接填写数值，格式：100
-     */
-    public static final String PREVIEW_STATISTICS_COVERAGE_OTHER = "preview:statistics:coverage:other";
-
-    /**
-     * 综合预览-统计-待处理报警（非 bqzm 角色使用）
-     * 待处理报警的数量
-     */
-    public static final String PREVIEW_STATISTICS_PENDING_ALARM_OTHER = "preview:statistics:pendingAlarm:other";
-
-    /**
-     * bqzm 角色编码：拥有该角色时读取当前配置，否则读取 ":other" 配置。
-     * 支持配置多个角色编码，英文逗号分隔（如 "bqzm,admin"），命中任意一个即视为 bqzm 角色。
-     */
-    public static final String ROLE_BQZM = "role:bqzm";
+    public static final String PREVIEW_STATISTICS_PENDING_ALARM_DISTRICT_PREFIX = "preview:statistics:pendingAlarm:district:";
 
     /**
      * 计划"持续验证"全局开关（原为计划级字段 verify_after_execute，2026-09-21 改为全局）。

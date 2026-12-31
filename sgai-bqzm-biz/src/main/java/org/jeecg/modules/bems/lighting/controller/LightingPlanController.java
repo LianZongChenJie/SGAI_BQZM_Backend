@@ -134,4 +134,15 @@ public class LightingPlanController {
         service.control(dto.getRelType(), dto.getRelIds(), dto.getOperationType(), dto.getSceneId(), dto.getProgramSceneIds());
         return Result.ok();
     }
+
+    /**
+     * 全区一键开关：按当前用户数据权限的片区集合，逐个片区下发控制
+     * 请求体只需 operationType（开启/关闭 或 OPEN/CLOSE），其余参数忽略
+     */
+    @ApiOperation("全区一键控制（按数据权限片区逐个下发）")
+    @RequiresPermissions("northAreaLighting:switch")
+    @PostMapping("/controlAll")
+    public Result<String> controlAll(@RequestBody LightingPlanControlDto dto){
+        return Result.ok(service.controlAllByDistrictScope(dto.getOperationType()));
+    }
 }

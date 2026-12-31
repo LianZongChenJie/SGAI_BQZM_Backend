@@ -4,15 +4,15 @@ import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import lombok.AllArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
-import org.apache.shiro.SecurityUtils;
-import org.jeecg.common.system.vo.LoginUser;
 import org.jeecg.modules.bems.constant.BusinessConfigConstant;
 import org.jeecg.modules.bems.lighting.entity.LightingArea;
 import org.jeecg.modules.bems.lighting.entity.LightingCircuit;
+import org.jeecg.modules.bems.lighting.entity.LightingDistrict;
 import org.jeecg.modules.bems.lighting.entity.LightingOperationLog;
-import org.jeecg.modules.bems.lighting.entity.LightingSceneDetail;
-import org.jeecg.modules.bems.lighting.mapper.LightingSceneDetailMapper;
 import org.jeecg.modules.bems.lighting.service.*;
+import org.jeecg.modules.bems.permission.entity.RoleDataPermission;
+import org.jeecg.modules.bems.permission.service.RoleDataPermissionService;
+import org.jeecg.modules.bems.permission.vo.UserDataScope;
 import org.jeecg.modules.bems.lighting.vo.AreaStatisticsVo;
 import org.jeecg.modules.bems.lighting.vo.EnergyStatisticsVo;
 import org.jeecg.modules.bems.lighting.vo.OnlineStatisticsVo;
@@ -21,7 +21,10 @@ import org.springframework.stereotype.Service;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.LocalDateTime;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 /**
@@ -37,74 +40,86 @@ public class LightingHomeServiceImpl implements ILightingHomeService {
     private final LightingService lightingService;
     private final ILightingOperationLogService lightingOperationLogService;
     private final IBusinessConfigService businessConfigService;
-    private final LightingSceneDetailMapper sceneDetailMapper;
+    private final ILightingDistrictService districtService;
+    private final RoleDataPermissionService roleDataPermissionService;
 
     @Override
     public AreaStatisticsVo getAreaStatistics() {
         AreaStatisticsVo vo = new AreaStatisticsVo();
-        List<LightingArea> list = areaService.list();
-        // 按空间名称（spaceName）去重统计地块数量，同一地块下的多条区域记录不重复计数
-        long total = list.stream()
-                .map(LightingArea::getSpaceName)
-                .filter(name -> name != null && !name.isEmpty())
-                .distinct()
-                .count();
-        // 已覆盖：按空间名称去重后，存在回路数 > 0 的地块数
-        long covered = list.stream()
-                .filter(area -> area.getCircuitCount() != null && area.getCircuitCount() > 0)
-                .map(LightingArea::getSpaceName)
-                .filter(name -> name != null && !name.isEmpty())
-                .distinct()
-                .count();
 
-        // 根据当前角色选择配置项：bqzm 角色读取当前配置，其他角色读取 ":other" 配置
-        boolean isBqzm = isBqzmRole();
-        String plotNumKey = isBqzm
-                ? BusinessConfigConstant.PREVIEW_STATISTICS_LIGHTING_PLOT_NUM
-                : BusinessConfigConstant.PREVIEW_STATISTICS_LIGHTING_PLOT_NUM_OTHER;
-        String coverageKey = isBqzm
-                ? BusinessConfigConstant.PREVIEW_STATISTICS_COVERAGE
-                : BusinessConfigConstant.PREVIEW_STATISTICS_COVERAGE_OTHER;
-        String pendingAlarmKey = isBqzm
-                ? BusinessConfigConstant.PREVIEW_STATISTICS_PENDING_ALARM
-                : BusinessConfigConstant.PREVIEW_STATISTICS_PENDING_ALARM_OTHER;
+        // 照明地块：按当前用户数据权限（片区）实时统计
+        // 分母 = 权限范围内片区数量（type=1，排除 type=2 区域型记录）
+        // 分子 = 其中"下有回路"的片区数（片区 -> 区域 district_id -> 回路 area_id）
+        // 覆盖率 = 分子 / 分母 * 100，四舍五入取整；未配置片区权限 = 看全部片区
+        Set<Long> allowedDistrictIds = null;
+        UserDataScope dataScope = roleDataPermissionService.getCurrentUserDataScope();
+        Set<Long> scopeIds = dataScope == null ? null : dataScope.getPermissionIds(RoleDataPermission.TYPE_DISTRICT);
+        if (scopeIds != null && !scopeIds.isEmpty()) {
+            allowedDistrictIds = scopeIds;
+        }
+        List<LightingDistrict> districts = districtService.list(
+                new LambdaQueryWrapper<LightingDistrict>().eq(LightingDistrict::getType, "1"));
+        if (allowedDistrictIds != null) {
+            Set<Long> allowed = allowedDistrictIds;
+            districts = districts.stream()
+                    .filter(d -> allowed.contains(d.getId()))
+                    .collect(Collectors.toList());
+        }
+        long totalDistrict = districts.size();
+        Set<Long> districtIds = districts.stream().map(LightingDistrict::getId).collect(Collectors.toSet());
+        Set<Long> coveredDistrict = new HashSet<>();
+        if (!districtIds.isEmpty()) {
+            List<LightingArea> areas = areaService.list(
+                    new LambdaQueryWrapper<LightingArea>().in(LightingArea::getDistrictId, districtIds));
+            if (!areas.isEmpty()) {
+                Map<Long, Long> areaToDistrict = areas.stream()
+                        .filter(a -> a.getDistrictId() != null)
+                        .collect(Collectors.toMap(LightingArea::getId, LightingArea::getDistrictId, (a, b) -> a));
+                Set<Long> areaIds = areaToDistrict.keySet();
+                List<LightingCircuit> circuits = circuitService.list(
+                        new LambdaQueryWrapper<LightingCircuit>().in(LightingCircuit::getAreaId, areaIds));
+                for (LightingCircuit circuit : circuits) {
+                    Long districtId = areaToDistrict.get(circuit.getAreaId());
+                    if (districtId != null) {
+                        coveredDistrict.add(districtId);
+                    }
+                }
+            }
+        }
+        long coveredDistrictCount = coveredDistrict.size();
+        vo.setTotalCount(coveredDistrictCount + "/" + totalDistrict);
+        vo.setCoveredCount(coveredDistrictCount);
+        vo.setCoverageRate(calcIntegerPercentage(coveredDistrictCount, totalDistrict));
 
-        vo.setTotalCount(businessConfigService.getValueByKey(plotNumKey));
-        vo.setCoveredCount(covered);
-        vo.setCoverageRate(calcPercentage(covered, total));
-        String valueByKey = businessConfigService.getValueByKey(coverageKey);
-        vo.setCoverageRate(BigDecimal.valueOf(Long.parseLong(valueByKey)));
-        vo.setPendingAlarm(businessConfigService.getValueByKey(pendingAlarmKey));
-        // 全部地块场景id：bqzm 角色读取当前配置，其他角色读取 ":other" 配置
-        String allAreaSceneKey = isBqzm
-                ? BusinessConfigConstant.PREVIEW_CONTROL_ALL_AREA_SCENEID
-                : BusinessConfigConstant.PREVIEW_CONTROL_ALL_AREA_SCENEID_OTHER;
-        String valueByKey1 = businessConfigService.getValueByKey(allAreaSceneKey);
-        vo.setAllAreaSceneId(valueByKey1);
-        // 根据配置的场景id，查询该场景的明细，聚合 relIds/relType（与片区场景查询一致）
-        fillSceneRel(valueByKey1, vo);
+        // 待处理报警：按片区配置求和（当前用户数据权限范围内片区；未配置权限=全部片区）
+        // 缺配置/空值/非数字按 0 处理
+        long pendingAlarmSum = 0L;
+        for (LightingDistrict district : districts) {
+            String alarmKey = BusinessConfigConstant.PREVIEW_STATISTICS_PENDING_ALARM_DISTRICT_PREFIX + district.getId();
+            String alarmValue = businessConfigService.getValueByKey(alarmKey);
+            if (StringUtils.isBlank(alarmValue)) {
+                continue;
+            }
+            try {
+                pendingAlarmSum += Long.parseLong(alarmValue.trim());
+            } catch (NumberFormatException e) {
+                log.warn("【综合预览】待处理报警配置非数字，按 0 处理: key={}, value={}", alarmKey, alarmValue);
+            }
+        }
+        vo.setPendingAlarm(String.valueOf(pendingAlarmSum));
         return vo;
     }
 
     /**
-     * 根据场景id 查询场景明细，聚合 relIds/relType 填充到 VO：
-     * - relType 取场景下第一条明细的 relType（场景设计上明细类型统一）
-     * - relIds 为场景下所有明细 relId 逗号拼接
+     * 计算百分比，四舍五入取整（分母为 0 返回 0）
      */
-    private void fillSceneRel(String sceneId, AreaStatisticsVo vo) {
-        if (StringUtils.isEmpty(sceneId)) {
-            return;
+    private BigDecimal calcIntegerPercentage(long part, long total) {
+        if (total == 0) {
+            return BigDecimal.ZERO;
         }
-        List<LightingSceneDetail> details = sceneDetailMapper.selectList(
-                new LambdaQueryWrapper<LightingSceneDetail>()
-                        .eq(LightingSceneDetail::getSceneId, Long.valueOf(sceneId.trim())));
-        if (details.isEmpty()) {
-            return;
-        }
-        vo.setRelType(details.get(0).getRelType());
-        vo.setRelIds(details.stream()
-                .map(d -> String.valueOf(d.getRelId()))
-                .collect(Collectors.joining(",")));
+        return BigDecimal.valueOf(part)
+                .multiply(BigDecimal.valueOf(100))
+                .divide(BigDecimal.valueOf(total), 0, RoundingMode.HALF_UP);
     }
 
     @Override
@@ -247,44 +262,6 @@ public class LightingHomeServiceImpl implements ILightingHomeService {
                 log.error("一键全关-区域[{}]关闭失败", area.getAreaName(), e);
             }
         }
-    }
-
-    /**
-     * 判断当前登录用户是否拥有 bqzm 角色
-     * 通过 Shiro 获取当前用户，判断其角色编码是否命中配置。
-     * 配置 role:bqzm 支持配置多个角色编码，英文逗号分隔（如 "bqzm,admin"），命中任意一个即视为 bqzm 角色。
-     */
-    private boolean isBqzmRole() {
-        try {
-            LoginUser sysUser = (LoginUser) SecurityUtils.getSubject().getPrincipal();
-            if (sysUser == null) {
-                // 未登录默认按非 bqzm 处理
-                return false;
-            }
-            String roleCodeStr = sysUser.getRoleCode();
-            if (StringUtils.isEmpty(roleCodeStr)) {
-                return false;
-            }
-            String configuredRoles = businessConfigService.getValueByKey(BusinessConfigConstant.ROLE_BQZM);
-            if (StringUtils.isEmpty(configuredRoles)) {
-                return false;
-            }
-            String[] configuredRoleCodes = configuredRoles.split(",");
-            for (String roleCode : roleCodeStr.split(",")) {
-                String userRoleCode = roleCode.trim();
-                if (StringUtils.isEmpty(userRoleCode)) {
-                    continue;
-                }
-                for (String configuredRoleCode : configuredRoleCodes) {
-                    if (userRoleCode.equals(configuredRoleCode.trim())) {
-                        return true;
-                    }
-                }
-            }
-        } catch (Exception e) {
-            log.warn("【综合预览】判断 bqzm 角色失败，按非 bqzm 处理", e);
-        }
-        return false;
     }
 
     private BigDecimal calcPercentage(long part, long total) {

@@ -47,6 +47,7 @@ public class LightingSceneController {
      * 导出场景列表Excel（查询条件同 listPage，不分页）
      */
     @ApiOperation("导出场景列表Excel")
+    @DataPermission
     @GetMapping("/export")
     public void export(LightingSceneQueryDto params, HttpServletResponse response) {
         service.exportExcel(params, response);

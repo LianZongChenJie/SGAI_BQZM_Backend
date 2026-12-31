@@ -18,6 +18,7 @@ import org.jeecgframework.poi.excel.entity.ExportParams;
 import org.jeecgframework.poi.excel.entity.enmus.ExcelType;
 import org.jeecg.modules.bems.lighting.entity.LightingArea;
 import org.jeecg.modules.bems.lighting.entity.LightingCircuit;
+import org.jeecg.modules.bems.lighting.entity.LightingDistrict;
 import org.jeecg.modules.bems.lighting.entity.LightingOperationLog;
 import org.jeecg.modules.bems.lighting.entity.LightingPlan;
 import org.jeecg.modules.bems.lighting.entity.LightingPlanExecutionTime;
@@ -29,6 +30,9 @@ import org.jeecg.modules.bems.lighting.mapper.LightingSceneDetailMapper;
 import org.jeecg.modules.bems.lighting.mq.send.LightingSendService;
 import org.jeecg.modules.bems.lighting.service.*;
 import org.jeecg.modules.bems.lighting.util.LightingPlanLogText;
+import org.jeecg.modules.bems.permission.entity.RoleDataPermission;
+import org.jeecg.modules.bems.permission.service.RoleDataPermissionService;
+import org.jeecg.modules.bems.permission.vo.UserDataScope;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -77,6 +81,16 @@ public class LightingPlanServiceImpl extends ServiceImpl<LightingPlanMapper, Lig
      * 配置日志文案（与 /bems/lighting/timerTask 共用同一套口径）
      */
     private final LightingPlanLogText lightingPlanLogText;
+
+    /**
+     * 片区服务：全区一键控制时取片区 scene_id
+     */
+    private final ILightingDistrictService lightingDistrictService;
+
+    /**
+     * 数据权限：取当前用户允许的片区（DISTRICT）
+     */
+    private final RoleDataPermissionService roleDataPermissionService;
 
 
     @Override
@@ -748,6 +762,165 @@ public class LightingPlanServiceImpl extends ServiceImpl<LightingPlanMapper, Lig
 
 
 
+    /**
+     * 场景归属校验：
+     * 当前用户配置了片区数据权限（DISTRICT）时，校验本次控制涉及的场景是否全部落在其允许片区内；
+     * 未配置片区权限（看全部）时不限制。涉及的场景 = sceneId + （relType=区域 时 relIds 中属于场景的 id）。
+     */
+    private void checkSceneScope(String relType, Set<Long> ids, Long sceneId) {
+        Set<Long> allowedDistricts = null;
+        UserDataScope dataScope = roleDataPermissionService.getCurrentUserDataScope();
+        Set<Long> scopeIds = dataScope == null ? null : dataScope.getPermissionIds(RoleDataPermission.TYPE_DISTRICT);
+        if (scopeIds != null && !scopeIds.isEmpty()) {
+            allowedDistricts = scopeIds;
+        }
+        if (allowedDistricts == null) {
+            return;
+        }
+        // 1. 显式传入的 sceneId
+        if (sceneId != null) {
+            LightingScene scene = lightingSceneService.getById(sceneId);
+            if (scene == null) {
+                throw new JeecgBootException("场景不存在: " + sceneId);
+            }
+            validateSceneDistrict(scene, allowedDistricts);
+        }
+        // 2. relType=区域 时，relIds 里可能混有场景 id（场景/区域/节目共用一套控制入口）
+        if (LightingPlan.REL_TYPE_AREA.equals(relType) && CollectionUtil.isNotEmpty(ids)) {
+            List<LightingScene> scenes = lightingSceneService.listByIds(ids);
+            if (CollectionUtil.isNotEmpty(scenes)) {
+                for (LightingScene scene : scenes) {
+                    validateSceneDistrict(scene, allowedDistricts);
+                }
+            }
+        }
+    }
+
+    /**
+     * 校验单个场景的所属片区是否在当前用户允许片区内
+     * 场景归属片区优先取 tag_id（该列存片区id）；tag_id 为空/非数字时按场景明细（区域/回路）反查所属片区；
+     * 反查不到片区或任一所属片区不在允许集合内 → 拒绝
+     */
+    private void validateSceneDistrict(LightingScene scene, Set<Long> allowedDistricts) {
+        String sceneName = StringUtils.isNotBlank(scene.getSceneName()) ? scene.getSceneName() : String.valueOf(scene.getId());
+        Set<Long> districtIds = new HashSet<>();
+        if (StringUtils.isNotBlank(scene.getTagId())) {
+            try {
+                districtIds.add(Long.parseLong(scene.getTagId().trim()));
+            } catch (NumberFormatException ignored) {
+                // tag_id 非数字时走明细反查
+            }
+        }
+        if (districtIds.isEmpty()) {
+            List<LightingSceneDetail> details = lightingSceneDetailMapper.selectList(
+                    new LambdaQueryWrapper<LightingSceneDetail>().eq(LightingSceneDetail::getSceneId, scene.getId()));
+            if (CollectionUtil.isNotEmpty(details)) {
+                for (LightingSceneDetail detail : details) {
+                    if (LightingPlan.REL_TYPE_AREA.equals(detail.getRelType()) && detail.getRelId() != null) {
+                        LightingArea area = lightingAreaService.getById(detail.getRelId());
+                        if (area != null && area.getDistrictId() != null) {
+                            districtIds.add(area.getDistrictId());
+                        }
+                    } else if (LightingPlan.REL_TYPE_CIRCUIT.equals(detail.getRelType()) && detail.getRelId() != null) {
+                        LightingCircuit circuit = lightingCircuitService.getById(detail.getRelId());
+                        if (circuit != null && circuit.getAreaId() != null) {
+                            LightingArea area = lightingAreaService.getById(circuit.getAreaId());
+                            if (area != null && area.getDistrictId() != null) {
+                                districtIds.add(area.getDistrictId());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (districtIds.isEmpty()) {
+            throw new JeecgBootException("无权操作场景【" + sceneName + "】：无法确定所属片区");
+        }
+        for (Long districtId : districtIds) {
+            if (!allowedDistricts.contains(districtId)) {
+                throw new JeecgBootException("无权操作场景【" + sceneName + "】：不属于当前账号的片区数据权限范围");
+            }
+        }
+    }
+
+    @Override
+    public String controlAllByDistrictScope(String operationType) {
+        // 1. 校验操作类型（与 control 保持一致：开启/关闭 或 OPEN/CLOSE）
+        String op = operationType == null ? null : operationType.trim();
+        if ("OPEN".equalsIgnoreCase(op)) {
+            op = LightingPlan.OPERATION_TYPE_OPEN;
+        } else if ("CLOSE".equalsIgnoreCase(op)) {
+            op = LightingPlan.OPERATION_TYPE_CLOSE;
+        }
+        if (!LightingPlan.OPERATION_TYPE_OPEN.equals(op) && !LightingPlan.OPERATION_TYPE_CLOSE.equals(op)) {
+            throw new JeecgBootException("operationType 必须为 开启/关闭 或 OPEN/CLOSE");
+        }
+        String opLabel = LightingPlan.OPERATION_TYPE_OPEN.equals(op) ? "全区开灯" : "全区关灯";
+
+        // 2. 取当前用户数据权限的片区集合：DISTRICT 为空/未配置 = 全部片区（与其它功能统一语义）
+        Set<Long> allowedDistrictIds = null;
+        UserDataScope dataScope = roleDataPermissionService.getCurrentUserDataScope();
+        Set<Long> scopeIds = dataScope == null ? null : dataScope.getPermissionIds(RoleDataPermission.TYPE_DISTRICT);
+        if (scopeIds != null && !scopeIds.isEmpty()) {
+            allowedDistrictIds = scopeIds;
+        }
+        // 注意：达梦/Oracle 兼容模式下 "" 等价于 NULL，不能用 ne(sceneId, "")（会把全部行过滤掉），改用 isNotNull + Java 判空
+        List<LightingDistrict> districts = lightingDistrictService.list(new LambdaQueryWrapper<LightingDistrict>()
+                .eq(LightingDistrict::getType, "1")
+                .isNotNull(LightingDistrict::getSceneId)
+                .orderByAsc(LightingDistrict::getSort));
+        districts = districts.stream()
+                .filter(d -> StringUtils.isNotBlank(d.getSceneId()))
+                .collect(Collectors.toList());
+        if (allowedDistrictIds != null) {
+            Set<Long> allowed = allowedDistrictIds;
+            districts = districts.stream()
+                    .filter(d -> allowed.contains(d.getId()))
+                    .collect(Collectors.toList());
+        }
+        if (CollectionUtil.isEmpty(districts)) {
+            return opLabel + "：当前账号没有可控制的片区（无片区数据权限或片区未配置场景）";
+        }
+
+        // 3. 逐个片区串行调用 control（片区 scene_id → 场景明细聚合 relType/relIds）
+        List<String> successNames = new ArrayList<>();
+        List<String> failMsgs = new ArrayList<>();
+        for (LightingDistrict district : districts) {
+            String districtName = StringUtils.isNotBlank(district.getDistrictName())
+                    ? district.getDistrictName() : String.valueOf(district.getId());
+            try {
+                Long sceneId = Long.valueOf(district.getSceneId().trim());
+                List<LightingSceneDetail> details = lightingSceneDetailMapper.selectList(
+                        new LambdaQueryWrapper<LightingSceneDetail>()
+                                .eq(LightingSceneDetail::getSceneId, sceneId)
+                                .orderByAsc(LightingSceneDetail::getSort));
+                if (CollectionUtil.isEmpty(details)) {
+                    failMsgs.add(districtName + "（场景无明细）");
+                    continue;
+                }
+                String relType = details.get(0).getRelType();
+                String relIds = details.stream()
+                        .map(d -> String.valueOf(d.getRelId()))
+                        .collect(Collectors.joining(","));
+                control(relType, relIds, op, sceneId, null);
+                successNames.add(districtName);
+            } catch (Exception e) {
+                log.error("【{}】片区[{}]控制失败", opLabel, districtName, e);
+                failMsgs.add(districtName + "（" + e.getMessage() + "）");
+            }
+        }
+
+        // 4. 汇总结果
+        StringBuilder sb = new StringBuilder(opLabel).append("：成功 ").append(successNames.size()).append(" 个片区");
+        if (!successNames.isEmpty()) {
+            sb.append("（").append(String.join("、", successNames)).append("）");
+        }
+        if (!failMsgs.isEmpty()) {
+            sb.append("，失败 ").append(failMsgs.size()).append(" 个（").append(String.join("；", failMsgs)).append("）");
+        }
+        return sb.toString();
+    }
+
     @Override
     public void control(String relType, String relIds, String operationType, Long sceneId, String programSceneIds) {
         if(StringUtils.isEmpty(relIds) && StringUtils.isEmpty(programSceneIds)){
@@ -782,6 +955,8 @@ public class LightingPlanServiceImpl extends ServiceImpl<LightingPlanMapper, Lig
                 throw new JeecgBootException("relType 必须为 区域 或 回路");
             }
         }
+        // 场景归属校验：当前用户配置了片区数据权限时，只能控制自己片区内的场景
+        checkSceneScope(relType, ids, sceneId);
         // relType=区域 时按场景查询列表（复用给日志场景名、泛光判断、状态同步，避免重复查询）
         List<org.jeecg.modules.bems.lighting.entity.LightingScene> sceneList = null;
         if(LightingPlan.REL_TYPE_AREA.equals(relType) && CollectionUtil.isNotEmpty(ids)){

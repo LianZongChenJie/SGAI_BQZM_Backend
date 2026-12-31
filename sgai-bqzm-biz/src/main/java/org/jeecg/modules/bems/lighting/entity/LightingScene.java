@@ -92,10 +92,10 @@ public class LightingScene extends BaseEntity {
     private String remark;
 
     /**
-     * 标签ID（冗余存储，用于场景分组/筛选展示）
-     * 数据权限字段：permission_type='TAG' 时按 tag_id 过滤
+     * 标签ID（冗余存储，用于场景分组/筛选展示；该列实际存片区 id）
+     * 数据权限字段：按片区(DISTRICT)数据权限过滤 tag_id
      */
-    @DataPermissionField(type = RoleDataPermission.TYPE_TAG, value = "tag_id")
+    @DataPermissionField(type = RoleDataPermission.TYPE_DISTRICT, value = "tag_id")
     @ApiModelProperty(value = "标签ID")
     private String tagId;
 

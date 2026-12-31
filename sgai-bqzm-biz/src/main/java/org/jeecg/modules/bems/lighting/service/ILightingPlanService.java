@@ -60,4 +60,14 @@ public interface ILightingPlanService extends IService<LightingPlan> {
      * @param sceneId 场景ID（可选），指定后只同步该场景状态；为空时自动反查包含这些目标的场景
      */
     void control(String relType, String relIds, String operationType, Long sceneId, String programSceneIds);
+
+    /**
+     * 全区一键控制（按当前用户数据权限的片区集合逐个下发）
+     * 遍历当前用户有数据权限的片区（type=1 且配置了 scene_id），逐个用片区场景调用 control。
+     * 未配置片区权限 = 全部片区；某个片区失败不影响后续片区，最后返回汇总结果。
+     *
+     * @param operationType 操作类型：开启、关闭（兼容 OPEN/CLOSE）
+     * @return 汇总结果文案（成功/失败片区数及失败原因）
+     */
+    String controlAllByDistrictScope(String operationType);
 }
