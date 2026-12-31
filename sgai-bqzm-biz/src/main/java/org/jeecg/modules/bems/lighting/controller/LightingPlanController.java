@@ -12,7 +12,6 @@ import org.jeecg.modules.bems.lighting.dto.LightingPlanQueryDto;
 import org.jeecg.modules.bems.lighting.entity.LightingPlan;
 import org.jeecg.modules.bems.lighting.entity.LightingPlanExecutionTime;
 import org.jeecg.modules.bems.lighting.service.ILightingPlanService;
-import org.jeecg.modules.bems.permission.annotation.ButtonPermission;
 import org.springframework.web.bind.annotation.*;
 
 import javax.servlet.http.HttpServletResponse;
@@ -50,7 +49,7 @@ public class LightingPlanController {
      * 新增计划
      */
     @ApiOperation("新增计划")
-    @ButtonPermission("northAreaLighting:switch")
+    @RequiresPermissions("northAreaLighting:switch")
     @PostMapping("/add")
     public Result<String> add(@RequestBody LightingPlan plan){
         service.add(plan);
@@ -61,7 +60,7 @@ public class LightingPlanController {
      * 编辑计划
      */
     @ApiOperation("编辑计划")
-    @ButtonPermission("northAreaLighting:switch")
+    @RequiresPermissions("northAreaLighting:switch")
     @PostMapping("/edit")
     public Result<String> edit(@RequestBody LightingPlan plan){
         service.edit(plan);
@@ -72,7 +71,7 @@ public class LightingPlanController {
      * 删除计划
      */
     @ApiOperation("删除计划")
-    @ButtonPermission("northAreaLighting:switch")
+    @RequiresPermissions("northAreaLighting:switch")
     @DeleteMapping("/delete")
     public Result<String> delete(@RequestParam Long id){
         service.delete(id);

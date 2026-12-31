@@ -10,7 +10,6 @@ import org.jeecg.modules.bems.lighting.dto.LightingAreaQueryDto;
 import org.jeecg.modules.bems.lighting.dto.LightingSpaceDto;
 import org.jeecg.modules.bems.lighting.entity.LightingArea;
 import org.jeecg.modules.bems.lighting.service.ILightingAreaService;
-import org.jeecg.modules.bems.permission.annotation.ButtonPermission;
 import org.jeecg.modules.bems.permission.annotation.DataPermission;
 import org.jeecg.modules.bems.permission.annotation.DataPermissionField;
 import org.springframework.web.bind.annotation.*;
@@ -81,7 +80,7 @@ public class LightingAreaController {
      * @param id 区域id
      */
     @ApiOperation("开启区域照明")
-    @ButtonPermission("northAreaLighting:switch")
+    @RequiresPermissions("northAreaLighting:switch")
     @PostMapping("/open")
     public Result<String> open(Long id){
         service.open(id);
@@ -93,7 +92,7 @@ public class LightingAreaController {
      * @param id 区域id
      */
     @ApiOperation("关闭区域照明")
-    @ButtonPermission("northAreaLighting:switch")
+    @RequiresPermissions("northAreaLighting:switch")
     @PostMapping("/close")
     public Result<String> close(Long id){
         service.close(id);

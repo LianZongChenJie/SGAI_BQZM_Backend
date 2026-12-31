@@ -13,7 +13,6 @@ import org.jeecg.modules.bems.lighting.dto.LightingSceneQueryDto;
 import org.jeecg.modules.bems.lighting.dto.LightingSpaceScenesVo;
 import org.jeecg.modules.bems.lighting.entity.LightingPlan;
 import org.jeecg.modules.bems.lighting.service.ILightingSceneService;
-import org.jeecg.modules.bems.permission.annotation.ButtonPermission;
 import org.jeecg.modules.bems.permission.annotation.DataPermission;
 import org.springframework.web.bind.annotation.*;
 
@@ -57,7 +56,7 @@ public class LightingSceneController {
      * 新增场景
      */
     @ApiOperation("新增场景（兼容 planName+relType+relIds+operationType 入参）")
-    @ButtonPermission("northAreaLighting:switch")
+    @RequiresPermissions("northAreaLighting:switch")
     @PostMapping("/add")
     @AutoLog(value = "场景配置-新增", logType = 2, operateType = 2)
     public Result<String> add(@RequestBody LightingSceneDto dto) {

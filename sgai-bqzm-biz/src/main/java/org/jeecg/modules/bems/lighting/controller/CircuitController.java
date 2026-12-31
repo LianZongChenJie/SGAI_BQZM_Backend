@@ -17,7 +17,6 @@ import org.jeecg.modules.bems.lighting.service.ILightingAreaService;
 import org.jeecg.modules.bems.lighting.service.ILightingCircuitService;
 import org.jeecg.modules.bems.lighting.service.ILightingDistrictService;
 import org.jeecg.modules.bems.lighting.service.ILightingPlanService;
-import org.jeecg.modules.bems.permission.annotation.ButtonPermission;
 import org.jeecg.modules.bems.permission.annotation.DataPermission;
 import org.jeecg.modules.bems.permission.holder.DataPermissionHolder;
 import org.jeecg.modules.bems.permission.vo.UserDataScope;
@@ -103,7 +102,7 @@ public class CircuitController {
      * @param id 回路id
      */
     @ApiOperation("开启回路")
-    @ButtonPermission("northAreaLighting:switch")
+    @RequiresPermissions("northAreaLighting:switch")
     @PostMapping("/open")
     public Result<String> open(@RequestParam Long id){
         service.open(id);
@@ -115,7 +114,7 @@ public class CircuitController {
      * @param id 回路id
      */
     @ApiOperation("关闭回路")
-    @ButtonPermission("northAreaLighting:switch")
+    @RequiresPermissions("northAreaLighting:switch")
     @PostMapping("/close")
     public Result<String> close(@RequestParam Long id){
         service.close(id);
